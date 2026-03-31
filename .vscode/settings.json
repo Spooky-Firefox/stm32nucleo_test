@@ -1,0 +1,23 @@
+{
+  "rust-analyzer.cargo.target": "thumbv7em-none-eabihf",
+  "rust-analyzer.check.allTargets": false,
+  "rust-analyzer.check.targets": [
+    "thumbv7em-none-eabihf"
+  ],
+  "cSpell.words": [
+    "baudrate",
+    "defmt",
+    "EXTI",
+    "GPIOA",
+    "GPIOB",
+    "GPIOC",
+    "monotonics",
+    "periph",
+    "pixelcolor",
+    "rtic",
+    "syscfg",
+    "sysclk",
+    "uart",
+    "USART"
+  ]
+}
