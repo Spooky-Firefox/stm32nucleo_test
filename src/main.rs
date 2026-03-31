@@ -30,31 +30,26 @@ use rtic::*;
 mod app {
     use core::fmt::Write;
     use cortex_m::asm::delay;
-    use defmt::{debug, info, warn};
+    use defmt::{info, warn};
     use embedded_graphics::{
-        Drawable,
-        mono_font::{MonoTextStyleBuilder, ascii::FONT_6X10},
         pixelcolor::BinaryColor,
         prelude::Point,
         primitives::{PrimitiveStyle, StyledDrawable},
-        text::{Baseline, Text},
     };
-    use embedded_io::Write as _;
     use ssd1306::prelude::I2CInterface;
     use stm32f4xx_hal::{
         Listen, gpio,
-        hal::pwm,
         i2c::Mode,
-        pac::{TIM2, TIM3, TIM4, tim3::RegisterBlock},
+        pac::TIM3,
         prelude::*,
         rcc::Config,
-        serial::{self, Tx},
+        serial::{self},
         syscfg::SysCfgExt,
-        timer::{C1, PwmChannel, PwmChannelDisabled},
+        timer::{C1, PwmChannel},
     };
 
     use rtic_monotonics::{
-        fugit::{TimerDurationU32, TimerDurationU64, TimerInstantU64},
+        fugit::{TimerDurationU64, TimerInstantU64},
         stm32::prelude::*,
         stm32_tim2_monotonic,
     };
@@ -89,22 +84,30 @@ mod app {
     #[init]
     fn init(ctx: init::Context) -> (Shared, Local) {
         info!("Starting up!");
+
+        // system configuration
         let mut dp = ctx.device;
         let mut rcc_periph = dp.RCC;
         let mut syscfg = dp.SYSCFG.constrain(&mut rcc_periph);
         let mut rcc = rcc_periph
             .constrain()
             .freeze(Config::hsi().sysclk(84.MHz()));
+
+        // split up and configure the GPIO ports
         let gpioa = dp.GPIOA.split(&mut rcc);
         let gpiob = dp.GPIOB.split(&mut rcc);
         let gpioc = dp.GPIOC.split(&mut rcc);
+
         let mut btn = gpioc.pc13.into_pull_up_input();
         btn.make_interrupt_source(&mut syscfg);
         btn.trigger_on_edge(&mut dp.EXTI, gpio::Edge::Falling);
         btn.enable_interrupt(&mut dp.EXTI);
         btn.clear_interrupt_pending_bit();
+        
         let led = gpioa.pa5.into_push_pull_output();
         let led2 = gpioa.pa6.into_push_pull_output();
+
+        // create serial interface for debugging and control
         let mut serial = dp
             .USART2
             .serial(
@@ -113,12 +116,16 @@ mod app {
                 &mut rcc,
             )
             .unwrap();
+        // enable interrupts
         serial.listen(serial::Event::RxNotEmpty);
-        let dur: TimerDurationU32<84_000_000> = 1u32.millis();
-        let (pwm_manager, (pwm_ch1, pwm_ch2, ..)) = dp.TIM3.pwm_us(100u32.micros(), &mut rcc);
-        let mut pwm_ch1 = pwm_ch1.with(led2);
+        
+        // create pwm channel for led2
+        let (_, (pwm_ch1, ..)) = dp.TIM3.pwm_us(100u32.micros(), &mut rcc);
+        let mut pwm_ch1: PwmChannel<TIM3, C1> = pwm_ch1.with(led2);
         pwm_ch1.set_duty(pwm_ch1.get_max_duty() / 2);
         pwm_ch1.enable();
+
+        // create i2c interface for display
         let i2c = dp.I2C1.i2c(
             (
                 stm32f4xx_hal::gpio::alt::i2c1::Scl::PB8(gpiob.pb8.into_alternate_open_drain()),
@@ -128,6 +135,7 @@ mod app {
             &mut rcc,
         );
 
+        // init display
         let display_interface = ssd1306::I2CDisplayInterface::new(i2c);
         let mut display = ssd1306::Ssd1306::new(
             display_interface,
@@ -139,25 +147,15 @@ mod app {
             .init_with_addr_mode(ssd1306::command::AddrMode::Horizontal)
             .unwrap();
         display.clear_buffer();
-
-        let text_style = MonoTextStyleBuilder::new()
-            .font(&FONT_6X10)
-            .text_color(BinaryColor::On)
-            .build();
-
-        Text::with_baseline("Hello world!", Point::zero(), text_style, Baseline::Top)
-            .draw(&mut display)
-            .unwrap();
-
-        Text::with_baseline("Hello Rust!", Point::new(0, 16), text_style, Baseline::Top)
-            .draw(&mut display)
-            .unwrap();
-
         display.flush().unwrap();
 
-        delay(21_000_000); // Wait for the debugger to attach
+        delay(21_000_000); // Wait for the debugger to attach, around .25 seconds.
+
         // note that our wfi breaks this, so we only get hte "starting up", but its good enough for now
+        // cpu clock is 84mhz
         Mono::start(84_000_000);
+        
+        // start our periodic tasks
         blink_led::spawn().unwrap();
         update_loop::spawn().unwrap();
         (
@@ -177,10 +175,12 @@ mod app {
             info!("Idle...");
             // wfi is commented out since it breaks rtt in this setup :(
             // cortex_m::asm::wfi();
+            // 1 sec delay as to not spam the logs too much, since wfi is not working
             delay(84_000_000);
         }
     }
 
+    /// this updates the display at 30hz, moving a circle around the screen and bouncing off the edges
     #[task(priority = 2)]
     async fn update_loop(_: update_loop::Context) -> ! {
         let mut vel = (1, 1);
@@ -198,44 +198,52 @@ mod app {
             if draw_screen::spawn(Point::new(pos.0, pos.1)).is_err() {
                 warn!("Failed to spawn draw_screen task");
             }
+            // update at ~30hz
             Mono::delay(33u64.millis()).await;
         }
     }
-
-    #[task(priority = 2, local = [led, toggle: bool = false], shared = [period, serial, pwm_ch1])]
+    /// this task toggles the led and pwm channel, and prints the time since the last toggle and the number of blinks to serial
+    /// the period of the toggling is controlled by the period shared variable, which can be set via uart commands
+    #[task(priority = 2,local = [led], shared = [period, serial, pwm_ch1])]
     async fn blink_led(mut ctx: blink_led::Context) -> ! {
-        let mut count = 0;
+        let mut toggle = false;
+        let mut blink_count = 0;
         let mut previous_blink: TimerInstantU64<84_000_000> = Mono::now();
         loop {
             ctx.local.led.toggle();
-            if *ctx.local.toggle {
-                *ctx.local.toggle = false;
+            // enable or disable the pwm channel based, aka led2 on/off
+            info!("Toggling pwm LED2");
+            if toggle {
+                toggle = false;
                 ctx.shared.pwm_ch1.lock(|p| p.disable());
             } else {
-                *ctx.local.toggle = true;
+                toggle = true;
                 ctx.shared.pwm_ch1.lock(|p| p.enable());
             }
 
-            count = count + 1;
-            ctx.shared.serial.lock(|s| s.write(b'a'));
+            
+            info!("Toggling LED");
             let period = ctx.shared.period.lock(|p| *p);
-            info!("Toggled LED");
-            Mono::delay(period).await;
+            
+            blink_count += 1;
+
             ctx.shared
-                .serial
-                .lock(|s| {
-                    writeln!(
-                        s,
-                        "blink period {} uS count {}",
-                        (Mono::now() - previous_blink).ticks() / 84,
-                        count
-                    )
-                })
-                .unwrap();
+            .serial
+            .lock(|s| {
+                writeln!(
+                    s,
+                    "blink period {} uS count {}",
+                    (Mono::now() - previous_blink).ticks() / 84,
+                    blink_count
+                )
+            })
+            .unwrap();
             previous_blink = Mono::now();
+            Mono::delay(period).await;
         }
     }
 
+    /// draws a circle at the given position, inverting the display if the invert flag is set
     #[task(priority = 1, local = [display], shared = [invert])]
     async fn draw_screen(mut ctx: draw_screen::Context, pos: Point) {
         let display = ctx.local.display;
@@ -247,15 +255,15 @@ mod app {
             let _ = display.set_invert(false);
         }
         display.clear_buffer();
-        // note that we discard the result of draws, since its not critical if they fail, and we dont want to panic if they do
-        if embedded_graphics::primitives::Circle::new(pos, 5)
+        // note that we dont handle error, since its not critical if they fail, and we dont want to panic if they do
+        // i do not like that we have to call Debug2Format, but ssd1306 does not implement defmt::Format for its errors
+        if let Err(e) =  embedded_graphics::primitives::Circle::new(pos, 5)
             .draw_styled(&PrimitiveStyle::with_fill(BinaryColor::On), display)
-            .is_err()
         {
-            warn!("Failed to draw circle");
+            warn!("Failed to draw circle: {:?}", defmt::Debug2Format(&e));
         }
-        if display.flush().is_err() {
-            warn!("Failed to flush display");
+        if let Err(e) = display.flush() {
+            warn!("Failed to flush display: {:?}", defmt::Debug2Format(&e));
         }
     }
 
@@ -277,38 +285,59 @@ mod app {
         }
     }
 
-    #[task(binds = USART2, priority = 3, local = [heapless_string : heapless::String<32> = heapless::String::new()], shared = [serial, period, pwm_ch1])]
+    #[task(binds = USART2, priority = 3, 
+        local = [
+            heapless_string : heapless::String<32> = heapless::String::new()
+        ],
+        shared = [
+            serial, period, pwm_ch1
+            ]
+        )]
     fn on_uart(mut ctx: on_uart::Context) {
         let mut serial = ctx.shared.serial;
-        if let Ok(byte) = serial.lock(|s| s.read()) {
+        let cmd_string = ctx.local.heapless_string;
+
+        while let Ok(byte) = serial.lock(|s| s.read()) {
             info!("Received byte: {}", byte);
-            ctx.local.heapless_string.push(byte as char).ok();
-        }
-        if ctx.local.heapless_string.ends_with('\n') {
-            let command = ctx.local.heapless_string.trim();
-            warn!("Received command: {}", command);
+            
+            if let Err(e) = cmd_string.push(byte as char) {
+                warn!("Failed to push byte to command string: {:?}", e);
+                continue;
+            }
+            if !cmd_string.ends_with('\n') {
+                continue;
+            }
+
+            let command = cmd_string.trim();
+            info!("Received command: {}", command);
             if let Some(freq_str) = command.strip_prefix("freq: ") {
-                if let Ok(freq) = freq_str.parse::<u64>() {
-                    info!("Setting frequency to {}", freq);
-                    ctx.shared.period.lock(|p| *p = freq.micros());
-                } else {
-                    warn!("Invalid frequency: {}", freq_str);
+                match freq_str.parse::<u64>() {
+                    Ok(freq) => {
+                        info!("Setting frequency to {}", freq);
+                        ctx.shared.period.lock(|p| *p = freq.micros());
+                    }
+                    Err(e) => {
+                        warn!("Invalid frequency: {:?}", defmt::Debug2Format(&e));
+                    }
                 }
             } else if let Some(duty_str) = command.strip_prefix("duty: ") {
-                if let Ok(duty) = duty_str.parse::<u64>() {
-                    info!("Setting duty cycle to {}", duty);
-                    ctx.shared.pwm_ch1.lock(|p| {
-                        let max_duty = p.get_max_duty() as u64;
-                        let duty = (duty * max_duty) / 100;
-                        p.set_duty(duty as u16);
-                    });
-                } else {
-                    warn!("Invalid duty cycle: {}", duty_str);
+                match duty_str.parse::<u64>() {
+                    Ok(duty) => {
+                        info!("Setting duty cycle to {}", duty);
+                        ctx.shared.pwm_ch1.lock(|p| {
+                            let max_duty = p.get_max_duty() as u64;
+                            let duty = (duty * max_duty) / 100;
+                            p.set_duty(duty as u16);
+                        });
+                    }
+                    Err(e) => {
+                        warn!("Invalid duty cycle: {:?}", defmt::Debug2Format(&e));
+                    }
                 }
             } else {
                 warn!("Unknown command: {}", command);
             }
-            ctx.local.heapless_string.clear();
+            cmd_string.clear();
         }
     }
 }
